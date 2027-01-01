@@ -1,1 +1,10 @@
-{"live_motion_enabled":false,"max_step_deg":20.0,"max_sweep_hours_sim":12.0,"max_sweep_minutes_real":15.0,"min_altitude_deg":15.0,"operator_pin":"CHANGE_ME_GENERATED_ON_FIRST_RUN","require_token":false}
+{
+  "live_motion_enabled": false,
+  "max_step_deg": 20.0,
+  "max_sweep_hours_sim": 12.0,
+  "max_sweep_minutes_real": 15.0,
+  "min_altitude_deg": 15.0,
+  "operator_pin": "CHANGE_ME_GENERATED_ON_FIRST_RUN",
+  "require_token": false,
+  "capture_dir": "MCP-Captures"
+}
