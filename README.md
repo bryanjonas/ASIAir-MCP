@@ -171,5 +171,4 @@ This server is its hands; ASTRO-NEO is the brain.
 Working on ASIAIR Mini firmware 15.71 with a ZWO AM3N mount, ASI585MC Pro
 main camera, ASI220MM Mini guide camera, and EAF focuser. Mount movement,
 native exposure, binning/gain control, and dithered sequences verified
-end-to-end. No license yet — ask before reusing beyond personal
-experimentation.
+end-to-end. Licensed under the [MIT License](LICENSE).
