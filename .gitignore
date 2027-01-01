@@ -1,0 +1,9 @@
+controller.json
+token
+obstacles.json
+*.log
+frames/
+__pycache__/
+*.fit
+*.fits
+.env

@@ -1,0 +1,19 @@
+[Unit]
+Description=ASIAir MCP server
+After=network.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/asiair-mcp
+# Set a real token here (or via a mode-600 EnvironmentFile) if you enable
+# require_token in controller.json. Never commit a real token.
+# Environment=ASIAIR_MCP_TOKEN=CHANGE_ME
+ExecStart=/usr/bin/python3 /home/pi/asiair-mcp/server.py
+Restart=on-failure
+RestartSec=5
+StandardOutput=append:/home/pi/asiair-mcp/server.log
+StandardError=append:/home/pi/asiair-mcp/server.log
+
+[Install]
+WantedBy=multi-user.target
