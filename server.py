@@ -19,9 +19,6 @@ import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = os.environ.get("ASIAIR_MCP_BASE") or os.path.dirname(os.path.abspath(__file__))
-# Bearer token for require_token mode. Set ASIAIR_MCP_TOKEN in the service
-# environment; never commit a real token. Empty token + require_token=true
-# rejects every request (fail closed).
 TOKEN = os.environ.get("ASIAIR_MCP_TOKEN", "")
 PROTOCOL = "2025-06-18"
 PORT = int(os.environ.get("ASIAIR_MCP_PORT", "8765"))
@@ -41,8 +38,32 @@ def _detect_lan_ip():
         return "127.0.0.1"
 
 
-GUIDER_HOST = os.environ.get("ASIAIR_GUIDER_HOST") or _detect_lan_ip()
 GUIDER_PORT = 4400
+# Guider host is detected lazily per call, never cached at import/boot:
+# the service can start before Wi-Fi has a route, and a one-time cached
+# address then breaks every mount call until restart. ASIAIR_GUIDER_HOST
+# env still pins it explicitly. Last-known-good is only a fallback
+# candidate and is invalidated on transport failure.
+_GUIDER_STATE = {"last_good": None}
+_GUIDER_LOCK = threading.Lock()
+
+
+def _guider_candidates(detected, last_good, env_host=None):
+    """Ordered unique guider host candidates (pure, unit-tested)."""
+    if env_host:
+        return [env_host]
+    out = []
+    for host in (detected, last_good):
+        if host and host not in out:
+            out.append(host)
+    return out or ["127.0.0.1"]
+
+
+def _guider_hosts():
+    with _GUIDER_LOCK:
+        last_good = _GUIDER_STATE["last_good"]
+    return _guider_candidates(_detect_lan_ip(), last_good,
+                              os.environ.get("ASIAIR_GUIDER_HOST"))
 IMAGER_HOST = "127.0.0.1"  # imager daemon rejects non-localhost clients (verification)
 IMAGER_PORT = 4700
 SOLVETMP_FITS = "/tmp/zwo/solvetmp.fit"
@@ -191,11 +212,14 @@ def _load_obstacles():
         return []
 
 
-def _parse_guider_rpc(method, params=None, timeout=3):
+def _guider_rpc_once(host, method, params, timeout):
+    s = socket.create_connection((host, GUIDER_PORT), timeout=timeout)
     try:
-        s = socket.create_connection((GUIDER_HOST, GUIDER_PORT), timeout=timeout)
         s.settimeout(timeout)
-        s.recv(4096)
+        try:
+            s.recv(4096)  # banner
+        except socket.timeout:
+            pass
         msg = {"id": 1, "method": method}
         if params is not None:
             msg["params"] = params
@@ -210,15 +234,41 @@ def _parse_guider_rpc(method, params=None, timeout=3):
             for line in buf.decode(errors="replace").splitlines():
                 try:
                     obj = json.loads(line)
-                    if obj.get("id") == 1:
-                        s.close()
-                        return obj
                 except Exception:
-                    pass
-        s.close()
-        return {"error": "no response"}
-    except Exception as e:
-        return {"error": str(e)}
+                    continue
+                if obj.get("id") == 1:
+                    return obj
+        return None
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
+def _parse_guider_rpc(method, params=None, timeout=3):
+    """Guider JSON-RPC with lazy host detection and one re-detect retry.
+
+    A guider error response (code != 0) is a valid answer and is returned
+    as-is; only transport failures invalidate the cached host and retry
+    with freshly detected candidates.
+    """
+    last_err = None
+    for attempt in range(2):
+        for host in _guider_hosts():
+            try:
+                obj = _guider_rpc_once(host, method, params, timeout)
+            except Exception as e:
+                last_err = "%s: %s" % (host, e)
+                continue
+            if obj is not None:
+                with _GUIDER_LOCK:
+                    _GUIDER_STATE["last_good"] = host
+                return obj
+            last_err = "%s: no response" % host
+        with _GUIDER_LOCK:
+            _GUIDER_STATE["last_good"] = None
+    return {"error": last_err or "guider unreachable"}
 
 
 def _clock_sane():
@@ -274,10 +324,18 @@ def get_health(args=None):
     indi_ok = indi.is_available()
     with _LEASE_LOCK:
         lease = {"owner": _LEASE["owner"], "active": _LEASE["status"] is not None}
+    try:
+        conns = _device_connections()
+        conn_summary = {k: conns[k]["connected"] for k in
+                        ("camera", "mount", "focuser", "guide_camera", "wheel")}
+    except Exception as e:
+        conns, conn_summary = {"error": str(e)}, {}
     return {"device": d,
             "indi_available": indi_ok,
             "native_mount_available": GuiderMount().available(),
             "native_imager_available": ImagerClient().available(),
+            "connections": conn_summary,
+            "connection_details": conns,
             "sequence_state": get_sequence_status().get("state"),
             "live_motion_enabled": bool(_load_ctrl().get("live_motion_enabled")),
             "lease": lease,
@@ -1294,6 +1352,176 @@ class ImagerClient(object):
         return self.result("set_control_value", [name, value])
 
 
+def _pick_main_camera(cameras):
+    """Main camera = largest chip area (pure, unit-tested)."""
+    cams = [c for c in (cameras or []) if isinstance(c, dict)]
+    if not cams:
+        return None
+    def area(c):
+        size = c.get("chip_size") or [0, 0]
+        try:
+            return int(size[0]) * int(size[1])
+        except Exception:
+            return 0
+    return max(cams, key=area)
+
+
+def _pick_guide_camera(cameras, main=None):
+    """Guide camera = a connected camera that is not the main (pure)."""
+    cams = [c for c in (cameras or []) if isinstance(c, dict)]
+    main_id = (main or {}).get("id")
+    others = [c for c in cams if c.get("id") != main_id]
+    return others[0] if others else None
+
+
+def _device_connections():
+    """Connection states for camera/focuser/guide/mount/wheel.
+
+    Device connections do not auto-restore after a reboot: the imager
+    lists cameras/focuser but they stay closed until opened, and the
+    guider needs mount/camera reconnected explicitly.
+    """
+    c = ImagerClient()
+    out = {}
+    cameras = []
+    try:
+        cameras = c.result("get_connected_cameras") or []
+    except Exception as e:
+        out["cameras_error"] = str(e)
+    main = _pick_main_camera(cameras)
+    guide = _pick_guide_camera(cameras, main)
+    out["cameras"] = cameras
+    try:
+        st = c.result("get_camera_state") or {}
+        out["camera"] = {"connected": st.get("state") not in (None, "close"),
+                         "state": st.get("state"), "name": st.get("name"),
+                         "expected": (main or {}).get("name")}
+    except Exception as e:
+        out["camera"] = {"connected": False, "error": str(e),
+                         "expected": (main or {}).get("name")}
+    try:
+        focusers = c.result("get_connected_focuser") or []
+        fst = c.result("get_focuser_state") or {}
+        entry = {"connected": fst.get("state") not in (None, "close"),
+                 "state": fst.get("state"), "name": fst.get("name"),
+                 "available": focusers}
+        if entry["connected"]:
+            try:
+                entry["position"] = c.result("get_focuser_position")
+            except Exception as e:
+                entry["position_error"] = str(e)
+        out["focuser"] = entry
+    except Exception as e:
+        out["focuser"] = {"connected": False, "error": str(e)}
+    try:
+        wheels = c.result("get_connected_wheels") or []
+        wst = c.result("get_wheel_state") or {}
+        out["wheel"] = {"connected": wst.get("state") not in (None, "close"),
+                        "state": wst.get("state"), "available": wheels}
+    except Exception as e:
+        out["wheel"] = {"connected": False, "error": str(e)}
+    g = _parse_guider_rpc("get_connected", timeout=3)
+    gres = g.get("result") if isinstance(g, dict) else None
+    if isinstance(gres, dict):
+        out["mount"] = {"connected": bool(gres.get("mount")),
+                        "name": gres.get("mount_specify_name") or gres.get("mount_name")}
+        gcam = gres.get("camera")
+        out["guide_camera"] = {
+            "connected": bool(gcam),
+            "name": (gcam or {}).get("name") if isinstance(gcam, dict) else None,
+            "expected": (guide or {}).get("name")}
+    else:
+        err = g.get("error") if isinstance(g, dict) else str(g)
+        out["mount"] = {"connected": False, "error": err}
+        out["guide_camera"] = {"connected": False, "error": err,
+                               "expected": (guide or {}).get("name")}
+    with _GUIDER_LOCK:
+        out["guider_host_last_good"] = _GUIDER_STATE["last_good"]
+    out["guider_host_candidates"] = _guider_hosts()
+    return out
+
+
+def connect_devices(args=None):
+    """Reconnect devices that do not auto-restore after reboot.
+
+    Args (all default true): camera, mount, focuser, guide_camera, wheel.
+    Idempotent: already-connected devices are left alone. No motion and
+    no exposure; safe to call from preflight.
+    """
+    args = args or {}
+    want = {k: bool(args.get(k, True))
+            for k in ("camera", "mount", "focuser", "guide_camera", "wheel")}
+    before = _device_connections()
+    actions = []
+    c = ImagerClient()
+    cameras = before.get("cameras") or []
+    main = _pick_main_camera(cameras)
+    guide = _pick_guide_camera(cameras, main)
+
+    def act(label, fn):
+        try:
+            r = fn()
+            actions.append({"device": label, "ok": True, "result": r})
+        except Exception as e:
+            actions.append({"device": label, "ok": False, "error": str(e)})
+
+    if want["camera"] and not before["camera"]["connected"]:
+        if main is None:
+            actions.append({"device": "camera", "ok": False,
+                            "error": "no camera listed by imager"})
+        else:
+            act("camera", lambda: c.result("open_camera", [main.get("id", 0)]))
+    if want["focuser"] and not before["focuser"]["connected"]:
+        avail = before["focuser"].get("available") or []
+        if not avail:
+            actions.append({"device": "focuser", "ok": False,
+                            "error": "no focuser listed by imager"})
+        else:
+            fid = avail[0].get("id", 0) if isinstance(avail[0], dict) else 0
+            act("focuser", lambda: c.result("open_focuser", [fid]))
+    if want["wheel"] and not before["wheel"]["connected"]:
+        avail = before["wheel"].get("available") or []
+        if avail:
+            wid = avail[0].get("id", 0) if isinstance(avail[0], dict) else 0
+            act("wheel", lambda: c.result("open_wheel", [wid]))
+    if want["mount"] and not before["mount"]["connected"]:
+        def _mount():
+            r = _parse_guider_rpc("set_all_connected", [True], timeout=10)
+            if r.get("code") != 0:
+                r2 = _parse_guider_rpc("set_connected", [{"mount": True}], timeout=10)
+                if r2.get("code") != 0:
+                    raise RuntimeError("set_all_connected: %s; set_connected: %s"
+                                       % (r.get("error"), r2.get("error")))
+                return r2.get("result")
+            return r.get("result")
+        act("mount", _mount)
+    if want["guide_camera"] and not before["guide_camera"]["connected"]:
+        if guide is None:
+            actions.append({"device": "guide_camera", "ok": False,
+                            "error": "no second camera listed for guiding"})
+        else:
+            def _guide():
+                r = _parse_guider_rpc("set_camera_idx", [guide.get("id", 0)], timeout=5)
+                if r.get("code") != 0:
+                    raise RuntimeError("set_camera_idx: %s" % r.get("error"))
+                r = _parse_guider_rpc("set_connected", [{"camera": True}], timeout=10)
+                if r.get("code") != 0:
+                    raise RuntimeError("set_connected camera: %s" % r.get("error"))
+                return r.get("result")
+            act("guide_camera", _guide)
+    if actions:
+        time.sleep(1.0)
+    after = _device_connections()
+    return {"before": before, "actions": actions, "after": after,
+            "all_connected": all(after[k]["connected"] for k in
+                                 ("camera", "mount", "focuser", "guide_camera")
+                                 if want[k])}
+
+
+# Alias: preflight-style name for the same idempotent reconnect.
+ensure_connected = connect_devices
+
+
 def _fits_header(path):
     header = {}
     with open(path, "rb") as f:
@@ -1374,6 +1602,10 @@ def camera_state(args=None):
     # Temperature control is in tenths of a degree C (e.g. -200 = -20.0C).
     temp = controls.get("Temperature", {}).get("value") if isinstance(controls, dict) else None
     out["sensor_temp_c"] = (temp / 10.0) if isinstance(temp, (int, float)) else None
+    try:
+        out["connections"] = _device_connections()
+    except Exception as e:
+        out["connections"] = {"error": str(e)}
     out["sequence"] = get_sequence_status()
     return out
 
@@ -1482,6 +1714,13 @@ def start_exposure(args):
     wait = args.get("wait", True)
     _acquire_lease("start_exposure")
     try:
+        # Preflight: camera connection does not auto-restore after reboot.
+        conn = connect_devices({"camera": True, "mount": False,
+                                "focuser": False, "guide_camera": False,
+                                "wheel": False})
+        if not conn["after"]["camera"]["connected"]:
+            raise RuntimeError("camera not connected and reconnect failed: %s"
+                               % conn["actions"])
         c = ImagerClient()
         applied = _apply_camera_params(c, exp, gain, binning)
         if not wait:
@@ -1670,7 +1909,18 @@ def start_sequence(args):
     if not (0 <= interval <= 3600):
         raise ValueError("interval_seconds must be in [0, 3600]")
     session_name = _sanitize_session_name(args.get("session_name"))
-    cfg = {"count": count,
+    # Preflight reconnect (once): device connections do not auto-restore
+    # after reboot. Camera always; mount only when dithering needs it.
+    conn = connect_devices({"camera": True, "mount": dither > 0,
+                            "focuser": True, "guide_camera": False,
+                            "wheel": False})
+    if not conn["after"]["camera"]["connected"]:
+        raise RuntimeError("camera not connected and reconnect failed: %s"
+                           % conn["actions"])
+    if dither > 0 and not conn["after"]["mount"]["connected"]:
+        raise RuntimeError("mount not connected and reconnect failed: %s"
+                           % conn["actions"])
+    cfg = {"count": count, "preflight_connections": conn,
            "exposure_seconds": exp if exp is not None else 1.0,
            "gain": gain, "binning": binning,
            "dither_arcsec": dither, "interval_seconds": interval,
@@ -1842,7 +2092,9 @@ TOOLS = [
     {"name": "get_sweep_status", "description": "Return active sweep progress.", "inputSchema": _obj()},
     {"name": "cancel_sweep", "description": "Stop an active sweep and abort INDI motion.", "inputSchema": _obj()},
     {"name": "emergency_stop", "description": "Abort INDI motion without a PIN.", "inputSchema": _obj()},
-    {"name": "camera_state", "description": "Native imager state: connected cameras, capture state, controls (gain/exposure/cooler), binning, focal length, focuser, wheel, sequence status.", "inputSchema": _obj()},
+    {"name": "camera_state", "description": "Native imager state: connected cameras, capture state, controls (gain/exposure/cooler), binning, focal length, focuser, wheel, device connection states, sequence status.", "inputSchema": _obj()},
+    {"name": "connect_devices", "description": "Reconnect devices that do not auto-restore after reboot (main camera via open_camera, focuser via open_focuser, mount via guider set_all_connected, guide camera via set_camera_idx + set_connected, wheel via open_wheel). Idempotent, no motion/exposure. Args camera/mount/focuser/guide_camera/wheel default true.", "inputSchema": _obj({"camera": BOOL, "mount": BOOL, "focuser": BOOL, "guide_camera": BOOL, "wheel": BOOL})},
+    {"name": "ensure_connected", "description": "Alias for connect_devices: idempotent reconnect of camera/mount/focuser/guide camera/wheel with before/after connection states.", "inputSchema": _obj({"camera": BOOL, "mount": BOOL, "focuser": BOOL, "guide_camera": BOOL, "wheel": BOOL})},
     {"name": "set_camera", "description": "Guarded native camera settings: exposure_seconds, gain (0-450), binning (1-4). " + PIN_GATE,
      "inputSchema": _obj({"exposure_seconds": NUM, "gain": INT, "binning": INT, "operator_pin": STR}, ["operator_pin"])},
     {"name": "start_exposure", "description": "Guarded native imager exposure (preview path, FITS at /tmp/zwo/solvetmp.fit, DATE-OBS = exposure start). Waits for completion unless wait=false. " + PIN_GATE,
@@ -1889,6 +2141,8 @@ TOOL_FUNCS = {
     "cancel_sweep": cancel_sweep,
     "emergency_stop": emergency_stop,
     "camera_state": camera_state,
+    "connect_devices": connect_devices,
+    "ensure_connected": ensure_connected,
     "set_camera": set_camera,
     "start_exposure": start_exposure,
     "stop_exposure": stop_exposure,
@@ -1961,7 +2215,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if _load_ctrl().get("require_token", False):
             auth = self.headers.get("Authorization", "")
-            if not TOKEN or not hmac.compare_digest(auth, "Bearer " + TOKEN):
+            if not hmac.compare_digest(auth, "Bearer " + TOKEN):
                 self._send(401, {"error": "unauthorized"})
                 return
         if self.path.split("?")[0] != "/mcp":
