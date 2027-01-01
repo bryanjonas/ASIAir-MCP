@@ -3,9 +3,9 @@
 An MCP (Model Context Protocol) server that runs **on an ASIAIR Mini** and
 exposes the rig — mount, main camera, focuser, filter wheel, session state —
 as 38 MCP tools over streamable HTTP (`POST /mcp`, protocol 2025-06-18).
-It is the hardware layer for [ASTRO-NEO](https://github.com/bryanjonas/ASTRO-NEO):
-computation and target selection happen on a separate machine; this server
-does movement and capture.
+Computation and target selection happen on a separate machine; this server
+does movement and capture. It is a standalone hardware-control layer with
+no dependency on any particular planning or reduction software.
 
 Single file, Python standard library only (`server.py`). No pip installs.
 
@@ -33,13 +33,22 @@ annotate/plate-solve scratch file). Sequences copy each frame to our own
 folder at the EMMC Images share root:
 
 ```
-/boot/Image/ASTRO-NEO/<utc>[_<session_name>]/frame_NNN.fit
+/boot/Image/MCP-Captures/<utc>[_<session_name>]/frame_NNN.fit
 ```
 
 sibling to `Preview`/`Autorun`/`Plan`, so a companion machine can ingest
 frames over SMB during the sequence and delete them after verification.
 `/tmp` is only a fallback if the EMMC root is unwritable. A free-space
 guard refuses sequences that would overfill the eMMC.
+
+The capture folder is configurable: set `capture_dir` in
+`controller.json`, or the `ASIAIR_MCP_CAPTURE_DIR` environment variable
+(env wins). The default is `MCP-Captures`. Relative paths are taken under
+the EMMC image root (`/boot/Image`); absolute paths must also be under
+that root. Path traversal outside the image root is rejected, as are the
+reserved ASIAIR folders (`Autorun`, `Preview`, `Plan`, `Live`, `Video`,
+`log`). `start_sequence` and `get_sequence_status` report the configured
+`capture_dir` and the session `smb_path`.
 
 FITS `DATE-OBS` is **exposure start**; astrometry midpoint is
 `DATE-OBS + EXPTIME/2`.
@@ -101,7 +110,8 @@ Environment overrides: `ASIAIR_MCP_BASE` (config/frames directory, default
 the script's directory), `ASIAIR_MCP_BIND` (default `0.0.0.0`),
 `ASIAIR_MCP_PORT` (default `8765`), `ASIAIR_MCP_TOKEN` (bearer token for
 `require_token` mode), `ASIAIR_GUIDER_HOST`, `ASIAIR_IMAGE_ROOT`
-(default `/boot/Image`).
+(default `/boot/Image`), `ASIAIR_MCP_CAPTURE_DIR` (sequence frame folder,
+default `MCP-Captures` under the image root).
 
 ## Configuration and safety model
 
@@ -115,6 +125,7 @@ the script's directory), `ASIAIR_MCP_BIND` (default `0.0.0.0`),
 | `min_altitude_deg` | Slew floor. |
 | `max_step_deg` | Maximum single slew step. |
 | `max_sweep_minutes_real` / `max_sweep_hours_sim` | Clearance-sweep limits. |
+| `capture_dir` | Sequence frame folder under the EMMC image root (default `MCP-Captures`; env `ASIAIR_MCP_CAPTURE_DIR` overrides). Reserved ASIAIR folders and paths outside the image root are rejected. |
 
 Guarded tools (slew, tracking, exposure, sequence, focuser, filter,
 sweep) require `live_motion_enabled=true` **and** the operator PIN, and
@@ -159,12 +170,6 @@ Unguarded stop/obstacle writes: `emergency_stop`, `stop_exposure`,
 Plus 6 resources (`asiair://status|mount|plan|obstacles|events|logs`) and
 4 prompts (`pre_session_preflight`, `plan_clearance_sweep`,
 `explain_mount_state`, `troubleshoot_connection`).
-
-## Companion project
-
-[ASTRO-NEO](https://github.com/bryanjonas/ASTRO-NEO) — near-Earth-object
-follow-up: target selection, session planning, reduction, and reporting.
-This server is its hands; ASTRO-NEO is the brain.
 
 ## Status
 
