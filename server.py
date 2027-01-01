@@ -46,12 +46,19 @@ GUIDER_PORT = 4400
 IMAGER_HOST = "127.0.0.1"  # imager daemon rejects non-localhost clients (verification)
 IMAGER_PORT = 4700
 SOLVETMP_FITS = "/tmp/zwo/solvetmp.fit"
-# Sequence frames go to our own ASTRO-NEO folder at the EMMC Images share
-# root (/boot/Image, sibling to Preview/Autorun) so threadripper can ingest
-# them over SMB during a sequence. We hook the preview page, not Autorun.
-# /tmp is only a fallback if the EMMC root is unwritable.
+# Sequence frames go to a configurable folder at the EMMC Images share root
+# (/boot/Image, sibling to Preview/Autorun) so a companion machine can
+# ingest them over SMB during a sequence. We hook the preview page, not
+# Autorun. /tmp is only a fallback if the EMMC root is unwritable.
+# Capture folder: env ASIAIR_MCP_CAPTURE_DIR overrides controller.json
+# "capture_dir"; default "MCP-Captures". Relative paths are under the image
+# root; absolute paths must be under the image root. Reserved ASIAIR
+# folders and traversal outside the image root are rejected.
 EMMC_IMAGE_ROOT = os.environ.get("ASIAIR_IMAGE_ROOT", "/boot/Image")
-ASTRO_NEO_DIR = os.path.join(EMMC_IMAGE_ROOT, "ASTRO-NEO")
+DEFAULT_CAPTURE_DIR = "MCP-Captures"
+RESERVED_CAPTURE_DIRS = {"autorun", "preview", "plan", "live", "video",
+                         "log", "batch_stack_tmp",
+                         "system volume information"}
 FRAMES_DIR = os.environ.get("ASIAIR_MCP_FRAMES", "/tmp/asiair-mcp/frames")
 INDI_HOST = "127.0.0.1"
 INDI_PORT = 7624
@@ -80,7 +87,8 @@ def _load_ctrl():
                "min_altitude_deg": 15.0,
                "max_step_deg": 20.0,
                "max_sweep_minutes_real": 15.0,
-               "max_sweep_hours_sim": 12.0}
+               "max_sweep_hours_sim": 12.0,
+               "capture_dir": DEFAULT_CAPTURE_DIR}
         _write_json(CTRL_CONFIG, cfg)
         os.chmod(CTRL_CONFIG, 0o600)
     try:
@@ -88,6 +96,35 @@ def _load_ctrl():
     except Exception:
         return {"live_motion_enabled": False, "operator_pin": ""}
 
+
+
+def _resolve_capture_dir():
+    """Return (absolute_dir, smb_relative_dir) for sequence frames.
+
+    Precedence: ASIAIR_MCP_CAPTURE_DIR env, controller.json capture_dir,
+    default MCP-Captures. Raises ValueError on traversal outside the image
+    root or a reserved ASIAIR folder.
+    """
+    raw = (os.environ.get("ASIAIR_MCP_CAPTURE_DIR")
+           or _load_ctrl().get("capture_dir")
+           or DEFAULT_CAPTURE_DIR)
+    raw = str(raw).strip()
+    if not raw:
+        raise ValueError("capture_dir must not be empty")
+    root = os.path.realpath(EMMC_IMAGE_ROOT)
+    candidate = raw if os.path.isabs(raw) else os.path.join(root, raw)
+    candidate = os.path.realpath(candidate)
+    if candidate == root or os.path.commonpath([candidate, root]) != root:
+        raise ValueError(
+            "capture_dir %r must be a subfolder of the image root %s"
+            % (raw, root))
+    rel = os.path.relpath(candidate, root)
+    first = rel.split(os.sep)[0].lower()
+    if first in RESERVED_CAPTURE_DIRS:
+        raise ValueError(
+            "capture_dir %r uses reserved ASIAIR folder %r; choose another"
+            % (raw, rel.split(os.sep)[0]))
+    return candidate, rel.replace(os.sep, "/")
 
 CTRL = _load_ctrl()
 _LEASE_LOCK = threading.Lock()
@@ -1488,7 +1525,14 @@ _SEQ = {"state": "idle", "frames": []}
 
 def get_sequence_status(args=None):
     with _SEQ_LOCK:
-        return json.loads(json.dumps(_SEQ))
+        status = json.loads(json.dumps(_SEQ))
+    try:
+        cap_abs, cap_rel = _resolve_capture_dir()
+        status["capture_dir"] = cap_abs
+        status["capture_smb_path"] = cap_rel
+    except Exception as e:
+        status["capture_dir_error"] = str(e)
+    return status
 
 
 def _sanitize_session_name(raw):
@@ -1503,17 +1547,20 @@ def _sanitize_session_name(raw):
 def _prepare_sequence_output(session_name, count, binning):
     """Create the session output dir and enforce the free-space guard.
 
-    Primary: <EMMC root>/ASTRO-NEO/<session>/ (SMB-visible). Falls back to
-    /tmp only if the EMMC root is unwritable. Raises ValueError if free
-    space cannot hold count frames plus a 200MB margin.
+    Primary: <capture_dir>/<session>/ under the EMMC image root
+    (SMB-visible; default MCP-Captures). Falls back to /tmp only if the
+    EMMC root is unwritable. Invalid capture_dir config raises ValueError
+    (no silent fallback). Raises ValueError if free space cannot hold
+    count frames plus a 200MB margin.
     """
+    capture_abs, capture_rel = _resolve_capture_dir()
     stamp = datetime.datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
     session = stamp + ("_" + session_name if session_name else "")
     b = binning or 1
     frame_bytes = int(math.ceil(3840 / b) * math.ceil(2160 / b) * 2 + 100000)
     estimate = count * frame_bytes + 200 * 1024 * 1024
-    candidates = [(os.path.join(ASTRO_NEO_DIR, session),
-                   "ASTRO-NEO/" + session, "emmc"),
+    candidates = [(os.path.join(capture_abs, session),
+                   capture_rel + "/" + session, "emmc"),
                   (os.path.join(FRAMES_DIR, session), None, "tmpfs_fallback")]
     last_err = None
     for out_dir, smb_path, storage in candidates:
@@ -1537,6 +1584,7 @@ def _prepare_sequence_output(session_name, count, binning):
                 % (storage, out_dir, estimate / 1e6, count,
                    frame_bytes / 1e6, free / 1e6))
         return {"session": session, "output_dir": out_dir,
+                "capture_dir": capture_abs, "capture_smb_path": capture_rel,
                 "smb_path": smb_path, "storage": storage,
                 "estimated_bytes": estimate, "free_bytes_before": free}
     raise RuntimeError("no writable sequence output dir (EMMC or /tmp): %s" % last_err)
@@ -1646,6 +1694,8 @@ def start_sequence(args):
         _SEQ.clear()
         _SEQ.update({"state": "running", "config": cfg, "frames": [], "completed": 0,
                      "session": out["session"], "output_dir": out["output_dir"],
+                     "capture_dir": out["capture_dir"],
+                     "capture_smb_path": out["capture_smb_path"],
                      "smb_path": out["smb_path"], "storage": out["storage"],
                      "estimated_bytes": out["estimated_bytes"],
                      "free_bytes_before": out["free_bytes_before"],
@@ -1656,6 +1706,8 @@ def start_sequence(args):
     t = threading.Thread(target=_sequence_worker, args=(cfg,), daemon=True)
     t.start()
     return {"started": True, "config": cfg, "output_dir": out["output_dir"],
+            "capture_dir": out["capture_dir"],
+            "capture_smb_path": out["capture_smb_path"],
             "smb_path": out["smb_path"], "storage": out["storage"],
             "note": "poll get_sequence_status; cancel_sequence or emergency_stop to abort"}
 
@@ -1797,9 +1849,9 @@ TOOLS = [
      "inputSchema": _obj({"exposure_seconds": NUM, "seconds": NUM, "gain": INT, "binning": INT, "wait": BOOL, "operator_pin": STR}, ["operator_pin"])},
     {"name": "stop_exposure", "description": "Abort active native exposure and cancel any running sequence.", "inputSchema": _obj()},
     {"name": "get_last_frame", "description": "Metadata and FITS header subset of the last preview frame (/tmp/zwo/solvetmp.fit).", "inputSchema": _obj()},
-    {"name": "start_sequence", "description": "Guarded background exposure sequence: count x exposure_seconds, optional gain/binning, dither_arcsec (0-120, offset slews between frames), interval_seconds, session_name [A-Za-z0-9_-]. Preview frames copied to EMMC ASTRO-NEO/<utc>[_<session_name>]/ (SMB-visible, not Autorun; /tmp fallback only if EMMC unwritable). Refuses if free space < frames + 200MB margin. " + PIN_GATE,
+    {"name": "start_sequence", "description": "Guarded background exposure sequence: count x exposure_seconds, optional gain/binning, dither_arcsec (0-120, offset slews between frames), interval_seconds, session_name [A-Za-z0-9_-]. Preview frames copied to <capture_dir>/<utc>[_<session_name>]/ under the EMMC image root (default MCP-Captures; configurable via ASIAIR_MCP_CAPTURE_DIR env or controller.json capture_dir; SMB-visible, not Autorun; /tmp fallback only if EMMC unwritable). Refuses if free space < frames + 200MB margin. " + PIN_GATE,
      "inputSchema": _obj({"count": INT, "exposure_seconds": NUM, "gain": INT, "binning": INT, "dither_arcsec": NUM, "interval_seconds": NUM, "session_name": STR, "operator_pin": STR}, ["count", "exposure_seconds", "operator_pin"])},
-    {"name": "get_sequence_status", "description": "Sequence state, config, output_dir, smb_path, storage, per-frame records with saved paths.", "inputSchema": _obj()},
+    {"name": "get_sequence_status", "description": "Sequence state, config, capture_dir, output_dir, smb_path, storage, per-frame records with saved paths.", "inputSchema": _obj()},
     {"name": "cancel_sequence", "description": "Cancel running sequence and stop current exposure.", "inputSchema": _obj()},
     {"name": "get_focuser_position", "description": "Read native focuser position (INDI fallback).", "inputSchema": _obj()},
     {"name": "move_focuser", "description": "Guarded INDI focuser move. " + PIN_GATE,
