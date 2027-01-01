@@ -56,24 +56,29 @@ FITS `DATE-OBS` is **exposure start**; astrometry midpoint is
 ## How we got access to the ASIAIR (read this first)
 
 An ASIAIR Mini is a small Linux computer (Rockchip RV1126, eMMC storage)
-that you own, sitting on your LAN. This project was built by SSHing into
-**our own device on our own network** and installing the server in the
-`pi` account's home directory. There is no exploit code in this repo and
-no credentials are published here.
+that you own, sitting on your LAN. We got a shell on **our own device**
+through the signed OTA update path, using a key that ships inside the
+public ASIAIR Android app. Firmware 3.1 patched the older command-injection
+jailbreak, so we reproduced the app's own client verification and package
+signature instead.
 
-What you need to replicate it:
+**Full write-up: [docs/ACCESS.md](docs/ACCESS.md).** It covers the port
+scan, firmware unpacking, handshake, signature source, and exact
+`update_package.sh` shape. No passwords, tokens, or private keys appear
+here or in that document.
 
-1. **Shell access to your ASIAIR.** These devices ship with an SSH service
-   and a `pi` account. Community "jailbreak" write-ups for ASIAIR
-   Plus/Mini document how owners obtain SSH/sudo on their own hardware
-   without opening the unit. The safe method depends on exact hardware
-   revision and firmware, and getting it wrong can brick the device —
-   make a verified backup/restore plan first. We deliberately do not
-   publish credentials or a step-by-step bypass here.
-2. **Change the default password immediately, or go key-only.** A
+What you need to replicate it on your own hardware:
+
+1. **Shell access to your ASIAIR.** The signed-OTA path yields a
+   sudo-capable `pi` account on firmware 3.1. Do not invoke OTA packages
+   during an imaging session. Make a verified backup/restore plan first.
+2. **Change the `pi` password immediately, or go key-only.** A
    sudo-capable account with factory credentials on your LAN is the
    biggest risk in this whole setup — bigger than anything in this repo.
-3. Copy `server.py` to `/home/pi/asiair-mcp/` and run it (see below).
+3. **Firewall OTA ports 4350/4360 from untrusted hosts.** The app's
+   signing key is shared across devices, so any host that reaches those
+   ports can repeat the same signed-package path.
+4. Copy `server.py` to `/home/pi/asiair-mcp/` and run it (see below).
    Do **not** run it from `/tmp`: a reboot wipes `/tmp` and takes the
    server (and its config) with it. We learned that the hard way.
 
